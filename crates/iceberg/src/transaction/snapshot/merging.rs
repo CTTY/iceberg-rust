@@ -276,7 +276,7 @@ impl MergingSnapshotProducer {
                     path,
                     snapshot_id,
                     content,
-                    table.metadata().default_partition_spec_id(),
+                    table.metadata().default_partition_spec().clone(),
                     files,
                 )
                 .await?,

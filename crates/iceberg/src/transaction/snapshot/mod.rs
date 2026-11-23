@@ -189,34 +189,30 @@ pub(crate) async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>
 /// describes the files it was written for, which do not change. Nor is the
 /// default partition spec: the files name their own spec, which stays valid.
 pub(crate) struct AddedManifests {
-    /// One per content type today. Several once added files are grouped by
-    /// partition spec (#3500) or rolled over at a target size (#3499).
+    /// One per partition spec and content type today. Several per spec once
+    /// manifests roll over at a target size (#3499).
     pub manifests: Vec<ManifestFile>,
     pub format_version: FormatVersion,
 }
 
 /// Writes one manifest at `path` holding `files` as `Added` entries, all of
-/// which must belong to `partition_spec_id`, and returns its manifest-list entry.
-pub(crate) async fn write_added_manifest(
+/// which must belong to `partition_spec`, and returns its manifest-list entry.
+pub(crate) async fn write_added_manifest<'a>(
     table: &Table,
     path: String,
     snapshot_id: i64,
     content: ManifestContentType,
-    partition_spec_id: i32,
-    files: &[DataFile],
+    partition_spec: PartitionSpecRef,
+    files: impl IntoIterator<Item = &'a DataFile>,
 ) -> Result<ManifestFile> {
     let metadata = table.metadata();
-    let partition_spec = metadata
-        .partition_spec_by_id(partition_spec_id)
-        .ok_or_else(|| invalid_data!("Unknown partition spec id {partition_spec_id}"))?;
-
     let mut writer = new_manifest_writer(
         table,
         path,
         snapshot_id,
         content,
         metadata.current_schema().clone(),
-        partition_spec.clone(),
+        partition_spec,
     )?;
     let format_version = metadata.format_version();
     for file in files {
@@ -315,10 +311,15 @@ fn build_summary(
     );
 
     for data_file in added_files {
+        let partition_spec = metadata
+            .partition_spec_by_id(data_file.partition_spec_id)
+            .ok_or_else(|| {
+                invalid_data!("Unknown partition spec id {}", data_file.partition_spec_id)
+            })?;
         collector.add_file(
             data_file,
             metadata.current_schema().clone(),
-            metadata.default_partition_spec().clone(),
+            partition_spec.clone(),
         );
     }
 
@@ -509,14 +510,17 @@ pub(crate) async fn write_snapshot_commit(
         })
         .unwrap_or_default();
 
+    // `SetSnapshotRef` replaces the whole reference, so keep the retention of `main`, as Java does.
+    let main_retention = match metadata.refs.get(MAIN_BRANCH) {
+        Some(main) if main.is_branch() => main.retention.clone(),
+        _ => SnapshotRetention::branch(None, None, None),
+    };
+
     updates.extend([
         TableUpdate::AddSnapshot { snapshot },
         TableUpdate::SetSnapshotRef {
             ref_name: MAIN_BRANCH.to_string(),
-            reference: SnapshotReference::new(
-                snapshot_id,
-                SnapshotRetention::branch(None, None, None),
-            ),
+            reference: SnapshotReference::new(snapshot_id, main_retention),
         },
     ]);
 
@@ -542,12 +546,13 @@ pub(crate) mod tests {
 
     use super::simple::{AppendIntent, SimpleSnapshotProducer};
     use super::*;
+    use crate::ErrorKind;
     use crate::spec::{
         DataContentType, DataFileBuilder, Literal, Manifest, NestedField, PartitionSpec,
         PrimitiveType, Schema, SnapshotRef, SortOrder, TableMetadataBuilder, Transform, Type,
     };
+    use crate::transaction::Transaction;
     use crate::transaction::tests::make_v2_minimal_table;
-    use crate::{ErrorKind, TableUpdate};
 
     pub(super) fn data_file(table: &Table, path: &str, record_count: u64) -> DataFile {
         DataFileBuilder::default()
@@ -574,20 +579,8 @@ pub(crate) mod tests {
             snapshot_properties: HashMap::new(),
             data_files,
         });
-        let commit = producer.apply(table).await.unwrap();
-        with_snapshot(table, added_snapshot(commit))
-    }
-
-    /// Extracts the snapshot an `ActionCommit` adds.
-    pub(super) fn added_snapshot(mut commit: ActionCommit) -> SnapshotRef {
-        commit
-            .take_updates()
-            .into_iter()
-            .find_map(|u| match u {
-                TableUpdate::AddSnapshot { snapshot } => Some(SnapshotRef::new(snapshot)),
-                _ => None,
-            })
-            .expect("commit should add a snapshot")
+        let updates = producer.apply(table).await.unwrap().take_updates();
+        Transaction::update_table_metadata(table.clone(), &updates).unwrap()
     }
 
     /// Returns `table` with `snapshot` added and set as current, as a local
@@ -611,6 +604,32 @@ pub(crate) mod tests {
             .unwrap()
             .metadata;
         table.clone().with_metadata(Arc::new(metadata))
+    }
+
+    #[tokio::test]
+    async fn test_commit_keeps_main_branch_retention() {
+        let table = make_v2_minimal_table();
+        let table = append_to(&table, vec![data_file(&table, "test/1.parquet", 1)]).await;
+        let retention =
+            SnapshotRetention::branch(Some(9), Some(3_456_000_000), Some(2_592_000_000));
+        let main = SnapshotReference::new(
+            table.metadata().current_snapshot_id().unwrap(),
+            retention.clone(),
+        );
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_ref(MAIN_BRANCH, main)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = table.with_metadata(Arc::new(metadata));
+
+        let table = append_to(&table, vec![data_file(&table, "test/2.parquet", 1)]).await;
+
+        assert_eq!(table.metadata().refs[MAIN_BRANCH].retention, retention);
     }
 
     #[tokio::test]
